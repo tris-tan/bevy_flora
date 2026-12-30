@@ -38,7 +38,7 @@ use crate::mesh::MeshData;
 use crate::mesh::cut::{Notch, carve_notch, cut, fell_notched};
 use crate::mesh::branch::{bark_tile, prism_sides, skeleton_mesh};
 use crate::mesh::trunk::{trunk_mesh_with, trunk_pieces};
-use crate::pipeline::{aged_skeleton, build_aged};
+use crate::pipeline::aged_skeleton;
 use crate::plugin::{CoarseLevel, Growing, Paint, ProceduralTree, TreeAge, TreeRender, paint_child};
 use crate::shape::WoodCapsule;
 use crate::pool::{PoolColors, PoolRecolors, PooledLook, PooledShapeFilled, PooledTree, PooledTreeSpawned, TreePool};
@@ -369,8 +369,10 @@ pub(crate) fn start_felling(
         let Some(render) = render else { continue };
         let Some(paint) = render.paint.cloned_cpu() else { continue };
         let age = age.map_or(f32::INFINITY, |age| age.0);
-        let built = build_aged(&render.full, &tree.0, age);
-        if built.trunk.is_empty() {
+        // Only the wood is made again, to cut it: the leaves are drawn already.
+        let skeleton = aged_skeleton(&render.full, &tree.0, age);
+        let trunk = skeleton_mesh(&skeleton, &tree.0);
+        if trunk.is_empty() {
             commands.entity(entity).remove::<FellTree>();
             continue;
         }
@@ -389,11 +391,11 @@ pub(crate) fn start_felling(
         let scale = transform.scale.y.max(1.0e-4);
         // A notched tree is cut at the notch's floor; on a slope the saw goes in above the uphill
         // side of the trunk.
-        let notch = notch.and_then(|notch| notch_in(&built.trunk, notch, transform, &tree.0, ground.as_deref(), units.units_per_metre));
+        let notch = notch.and_then(|notch| notch_in(&trunk, notch, transform, &tree.0, ground.as_deref(), units.units_per_metre));
         let cut_y = notch
             .map_or_else(|| saw_height(transform, &tree.0, ground.as_deref(), fell.cut_height, units.units_per_metre), |n| n.floor);
-        let above = cut(&built.trunk, cut_y, true);
-        let below = cut(&built.trunk, cut_y, false);
+        let above = cut(&trunk, cut_y, true);
+        let below = cut(&trunk, cut_y, false);
         let unlit = colors.is_some_and(|colors| colors.0.unlit);
         let painted = colors.map_or_else(|| tree.0.clone(), |colors| colors.0.apply(&tree.0));
         let face = cut_face.get(&mut textures, &mut materials, unlit);
@@ -430,11 +432,11 @@ pub(crate) fn start_felling(
             Some(notch) => fell_notched(&above, notch),
             None => (above.kept, above.faces),
         };
-        let contact_set = contact_points(&wood, &built.skeleton, &tree.0, cut_y, trunk_reach);
+        let contact_set = contact_points(&wood, &skeleton, &tree.0, cut_y, trunk_reach);
         let (rest, contact) = rest_angle(&contact_set, hinge, axis, clearance);
         let length = wood.positions.iter().map(|p| (*p - hinge).length()).fold(trunk_reach, f32::max) * scale;
-        let crown = built.foliage.positions.iter().chain(&built.flowers.positions);
-        let crown_radius = crown.map(|p| Vec2::new(p.x, p.z).length()).fold(0.0, f32::max) * scale;
+        let crown = render.foliage.iter().chain(&render.flowers).filter_map(|(_, mesh)| meshes.get(mesh));
+        let crown_radius = crown.map(crown_reach).fold(0.0, f32::max) * scale;
         commands.entity(render.trunk).insert((Mesh3d(meshes.add(wood.into_bevy_mesh())), Visibility::Inherited));
         if !faces.is_empty() {
             commands.spawn((Mesh3d(meshes.add(faces.into_bevy_mesh())), MeshMaterial3d(face), ChildOf(entity)));
@@ -921,6 +923,12 @@ pub(crate) fn hinge_point(outlines: &[Vec<Vec3>], cut_y: f32, direction: Vec3) -
     (Vec3::new(centre.x, cut_y, centre.z) + direction * reach, reach)
 }
 
+/// How far the vertices of a leaf mesh reach from the trunk's axis, in the tree's own space.
+fn crown_reach(leaves: &Mesh) -> f32 {
+    let positions = leaves.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|positions| positions.as_float3());
+    positions.into_iter().flatten().map(|p| Vec2::new(p[0], p[2]).length()).fold(0.0, f32::max)
+}
+
 /// The points of the wood above the cut that can hold a falling tree up: the trunk and leader
 /// all along (sampled from `skeleton`), and the vertices of limbs at least [`CONTACT_SHARE`] as
 /// thick as the trunk at the cut and [`CONTACT_RADIUS`] (`uv1.x` is a wood vertex's radius,
@@ -1151,6 +1159,25 @@ mod tests {
             }
         }
         (low, lowest(low, 1).0)
+    }
+
+    #[test]
+    fn a_falling_tree_knows_how_far_its_drawn_crown_reaches() {
+        for preset in [TreePreset::Oak, TreePreset::Cherry, TreePreset::Spruce] {
+            let params = preset.params();
+            let built = build_tree(&params, f32::INFINITY);
+            let crown = built.foliage.positions.iter().chain(&built.flowers.positions);
+            let reach = crown.map(|p| p.xz().length()).fold(0.0, f32::max);
+            let mut app = app();
+            let scale = 1.5;
+            let at = Transform::from_scale(Vec3::splat(scale));
+            let tree = app.world_mut().spawn((ProceduralTree(params), at, FellTree::default())).id();
+            for _ in 0..4 {
+                app.update();
+            }
+            let felled = app.world().get::<Felled>(tree).unwrap();
+            assert_eq!(felled.fall.crown_radius, reach * scale, "{preset:?}");
+        }
     }
 
     #[test]
