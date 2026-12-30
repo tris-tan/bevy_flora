@@ -302,6 +302,11 @@ const CONTACT_RADIUS: f32 = 0.04;
 /// The furthest a felled tree turns, from upright: on flat ground its trunk meets the ground
 /// before 105°; down a steep slope it can lie along it, well past 90°.
 const REST_LIMIT: f32 = 150.0 * std::f32::consts::PI / 180.0;
+/// How far below the ground, in metres of the tree's own space, a point may be and still touch it.
+const TOUCHES: f32 = 1.0e-4;
+/// Halvings of the angle in which a point reaches the ground: [`REST_LIMIT`] over 2^16 is far
+/// finer than the eye.
+const REST_HALVINGS: usize = 16;
 /// The gap between bucked logs laid in a row, and between the first and the stump, metres (times
 /// [`FloraUnits`] in the world): enough that the row reads as separate logs, and their end grain
 /// shows between them.
@@ -951,38 +956,47 @@ pub(crate) fn contact_points(wood: &MeshData, skeleton: &Skeleton, params: &Tree
 /// reaches the ground, and that point; [`REST_LIMIT`] if none does. `clearance(p)` is how far
 /// `p` (in the tree's space) stands above the ground; points already below it before the fall
 /// (a limb low on the uphill side of a slope) are left out, as they would plough through.
+///
+/// `clearance` reads the ground, so it is called about twice for each point: the points come in the
+/// order in which they would reach level ground, and only one that is below the ground at the
+/// angle found so far reaches it earlier and is worth a search.
 pub(crate) fn rest_angle(points: &[Vec3], hinge: Vec3, axis: Vec3, clearance: impl Fn(Vec3) -> f32) -> (f32, Vec3) {
-    let points: Vec<Vec3> = points.iter().copied().filter(|p| clearance(*p) >= 0.0).collect();
-    let lowest = |angle: f32, stride: usize| {
-        let turn = Quat::from_axis_angle(axis, angle);
-        points
-            .iter()
-            .step_by(stride)
-            .map(|p| (*p, clearance(turn * (*p - hinge) + hinge)))
-            .fold((hinge, f32::INFINITY), |best, (p, y)| if y < best.1 { (p, y) } else { best })
-    };
-    let stride = (points.len() / 6000).max(1);
-    let step = 0.5f32.to_radians();
-    let mut below = None;
-    let mut angle = 0.0;
-    while angle < REST_LIMIT {
-        angle += step;
-        if lowest(angle, stride).1 < 0.0 {
-            below = Some(angle);
-            break;
+    let at = |p: Vec3, angle: f32| clearance(Quat::from_axis_angle(axis, angle) * (p - hinge) + hinge);
+    let mut points: Vec<(f32, Vec3)> =
+        points.iter().filter(|p| clearance(**p) >= 0.0).map(|p| (level_touch(*p, hinge, axis), *p)).collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut rest = None;
+    for &(_, p) in &points {
+        let limit = rest.map_or(REST_LIMIT, |(angle, _)| angle);
+        if at(p, limit) >= -TOUCHES {
+            continue;
         }
-    }
-    let Some(mut high) = below else { return (REST_LIMIT, lowest(REST_LIMIT, 1).0) };
-    let mut low = (high - step).max(0.0);
-    for _ in 0..14 {
-        let mid = 0.5 * (low + high);
-        if lowest(mid, 1).1 < 0.0 {
-            high = mid;
-        } else {
-            low = mid;
+        let (mut low, mut high) = (0.0, limit);
+        for _ in 0..REST_HALVINGS {
+            let mid = 0.5 * (low + high);
+            if at(p, mid) < 0.0 {
+                high = mid;
+            } else {
+                low = mid;
+            }
         }
+        rest = Some((low, p));
     }
-    (low, lowest(low, 1).0)
+    rest.unwrap_or_else(|| {
+        let lowest = points.iter().map(|&(_, p)| (at(p, REST_LIMIT), p)).min_by(|a, b| a.0.total_cmp(&b.0));
+        (REST_LIMIT, lowest.map_or(hinge, |(_, p)| p))
+    })
+}
+
+/// The angle, turning about `axis` through `hinge`, at which `p` reaches level ground at the
+/// tree's base; infinite if it passes above it. A point at `radius` from the hinge line, `lean`
+/// from upright, is `radius * cos(lean + angle)` above the hinge.
+fn level_touch(p: Vec3, hinge: Vec3, axis: Vec3) -> f32 {
+    let from = p - hinge;
+    let toward = from.dot(axis.cross(Vec3::Y));
+    let radius = toward.hypot(from.y);
+    if radius <= hinge.y { f32::INFINITY } else { (-hinge.y / radius).acos() - toward.atan2(from.y) }
 }
 
 /// The colour of fresh-cut wood, for a cut face without the end-grain picture.
@@ -1101,6 +1115,79 @@ mod tests {
             // It falls toward +x: the top of the trunk ends on that side.
             let top = points.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
             assert!((turn * (top - hinge) + hinge).x > hinge.x, "{preset:?}: fell the wrong way");
+        }
+    }
+
+    /// The rest angle found by looking at every point at every half degree.
+    fn rest_angle_by_steps(points: &[Vec3], hinge: Vec3, axis: Vec3, clearance: impl Fn(Vec3) -> f32) -> (f32, Vec3) {
+        let points: Vec<Vec3> = points.iter().copied().filter(|p| clearance(*p) >= 0.0).collect();
+        let lowest = |angle: f32, stride: usize| {
+            let turn = Quat::from_axis_angle(axis, angle);
+            points
+                .iter()
+                .step_by(stride)
+                .map(|p| (*p, clearance(turn * (*p - hinge) + hinge)))
+                .fold((hinge, f32::INFINITY), |best, (p, y)| if y < best.1 { (p, y) } else { best })
+        };
+        let stride = 1;
+        let step = 0.5f32.to_radians();
+        let mut below = None;
+        let mut angle = 0.0;
+        while angle < REST_LIMIT {
+            angle += step;
+            if lowest(angle, stride).1 < 0.0 {
+                below = Some(angle);
+                break;
+            }
+        }
+        let Some(mut high) = below else { return (REST_LIMIT, lowest(REST_LIMIT, 1).0) };
+        let mut low = (high - step).max(0.0);
+        for _ in 0..14 {
+            let mid = 0.5 * (low + high);
+            if lowest(mid, 1).1 < 0.0 {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        (low, lowest(low, 1).0)
+    }
+
+    #[test]
+    fn a_felled_tree_rests_where_a_look_at_each_half_degree_puts_it_with_few_reads_of_the_ground() {
+        use std::cell::Cell;
+        let level: fn(Vec2) -> f32 = |_| 0.0;
+        let slope: fn(Vec2) -> f32 = |at| 0.3 * at.x - 0.1 * at.y;
+        let hills: fn(Vec2) -> f32 = |at| 0.8 * (at.x * 0.45).sin() * (at.y * 0.45).cos();
+        for (ground, height) in [("level", level), ("slope", slope), ("hills", hills)] {
+            for preset in [TreePreset::Oak, TreePreset::Pine, TreePreset::Birch, TreePreset::Maple, TreePreset::Spruce, TreePreset::Cherry] {
+                let params = preset.params();
+                let tree = build_tree(&params, f32::INFINITY);
+                let above = cut(&tree.trunk, 0.5, true);
+                for step in 0..8 {
+                    let direction = Quat::from_rotation_y(step as f32 * std::f32::consts::FRAC_PI_4) * Vec3::X;
+                    let axis = Vec3::Y.cross(direction).normalize();
+                    let (hinge, reach) = hinge_point(&above.outlines, 0.5, direction);
+                    let points = contact_points(&above.kept, &tree.skeleton, &params, 0.5, reach);
+                    let clearance = |p: Vec3| p.y - height(p.xz());
+                    let (expected, _) = rest_angle_by_steps(&points, hinge, axis, clearance);
+                    let reads = Cell::new(0);
+                    let (rest, contact) = rest_angle(&points, hinge, axis, |p| {
+                        reads.set(reads.get() + 1);
+                        clearance(p)
+                    });
+                    let what = format!("{preset:?} on {ground}, direction {step}");
+                    assert!(
+                        (rest - expected).abs() < 0.5f32.to_radians(),
+                        "{what}: rests at {}°, not at {}°",
+                        rest.to_degrees(),
+                        expected.to_degrees()
+                    );
+                    let gap = clearance(Quat::from_axis_angle(axis, rest) * (contact - hinge) + hinge);
+                    assert!(gap.abs() < 0.01, "{what}: the contact point is {gap} m from the ground");
+                    assert!(reads.get() < 3 * points.len(), "{what}: {} reads for {} points", reads.get(), points.len());
+                }
+            }
         }
     }
 
